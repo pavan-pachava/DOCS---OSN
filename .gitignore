@@ -1,0 +1,28 @@
+# Build artifacts
+*.o
+*.out
+*.exe
+name_server
+storage_server
+client
+
+# Directories
+storage/
+logs/
+.vscode/
+.idea/
+
+# OS files
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*~
+
+# Core dumps
+core
+core.*
+
+# Backup files
+*.bak
+*.backup
