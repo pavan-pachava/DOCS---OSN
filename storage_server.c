@@ -2,6 +2,10 @@
 #include <sys/stat.h>
 #include <dirent.h>
 
+#ifndef SS_MAX_FILES
+#define SS_MAX_FILES 200
+#endif
+
 // Global data
 char storage_path[MAX_PATH_LEN] = "./storage/";
 int ss_id = -1;
@@ -17,7 +21,7 @@ typedef struct {
     pthread_mutex_t file_lock;
 } FileData;
 
-FileData file_storage[MAX_FILES_PER_SERVER];
+FileData *file_storage = NULL;
 int file_storage_count = 0;
 pthread_mutex_t storage_lock = PTHREAD_MUTEX_INITIALIZER;
 
@@ -50,9 +54,13 @@ int main(int argc, char* argv[]) {
     // Create storage directory
     mkdir(storage_path, 0755);
     
-    // Initialize file storage
-    memset(file_storage, 0, sizeof(file_storage));
-    for (int i = 0; i < MAX_FILES_PER_SERVER; i++) {
+    // Initialize file storage (allocate on heap to avoid huge .bss)
+    file_storage = calloc(SS_MAX_FILES, sizeof(FileData));
+    if (file_storage == NULL) {
+        perror("Failed to allocate file storage");
+        exit(1);
+    }
+    for (int i = 0; i < SS_MAX_FILES; i++) {
         pthread_mutex_init(&file_storage[i].file_lock, NULL);
     }
     
@@ -125,9 +133,20 @@ void register_with_name_server() {
     nm_addr.sin_port = htons(nm_port);
     inet_pton(AF_INET, nm_ip, &nm_addr.sin_addr);
     
-    if (connect(sockfd, (struct sockaddr*)&nm_addr, sizeof(nm_addr)) < 0) {
-        log_message("SS", "Failed to connect to Name Server");
-        exit(1);
+    // Retry connection up to 5 times with 500ms delay
+    int retries = 5;
+    while (connect(sockfd, (struct sockaddr*)&nm_addr, sizeof(nm_addr)) < 0) {
+        if (--retries == 0) {
+            log_message("SS", "Failed to connect to Name Server after retries");
+            exit(1);
+        }
+        close(sockfd);
+        log_message("SS", "Name Server not ready, retrying... (%d attempts left)", retries);
+        usleep(500000);
+        if ((sockfd = socket(AF_INET, SOCK_STREAM, 0)) < 0) {
+            log_message("SS", "Failed to create socket for NM registration");
+            exit(1);
+        }
     }
     
     Request req = {0};
@@ -201,7 +220,7 @@ void handle_create(int sockfd, Request* req) {
     
     pthread_mutex_lock(&storage_lock);
     
-    if (file_storage_count >= MAX_FILES_PER_SERVER) {
+    if (file_storage_count >= SS_MAX_FILES) {
         resp.status = ERR_SERVER_FULL;
         strcpy(resp.message, "Storage server full");
         send_response(sockfd, &resp);

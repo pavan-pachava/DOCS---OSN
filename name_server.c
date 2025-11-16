@@ -31,9 +31,10 @@ int find_client_by_username(const char* username);
 int find_storage_server(int ss_id);
 void* handle_client_connection(void* arg);
 void* handle_ss_connection(void* arg);
-void register_storage_server(int sockfd);
+void register_storage_server(int sockfd, Request* req);
 void register_client(int sockfd, Request* req);
 void handle_view_request(int sockfd, Request* req);
+void handle_forward_request(int sockfd, Request* req);
 void handle_create_request(int sockfd, Request* req);
 void handle_delete_request(int sockfd, Request* req);
 void handle_info_request(int sockfd, Request* req);
@@ -132,7 +133,7 @@ void* handle_client_connection(void* arg) {
     
     switch (req.op_code) {
         case OP_REGISTER_SS:
-            register_storage_server(sockfd);
+            register_storage_server(sockfd, &req);
             break;
         case OP_REGISTER_CLIENT:
             register_client(sockfd, &req);
@@ -161,8 +162,8 @@ void* handle_client_connection(void* arg) {
         case OP_STREAM:
         case OP_UNDO:
         case OP_EXEC:
-            // Forward to storage server
-            handle_view_request(sockfd, &req);
+            // Return storage server info so client can connect directly
+            handle_forward_request(sockfd, &req);
             break;
         default:
             log_message("NM", "Unknown operation: %d", req.op_code);
@@ -177,10 +178,7 @@ void* handle_client_connection(void* arg) {
 }
 
 // Register storage server
-void register_storage_server(int sockfd) {
-    Request req;
-    recv_request(sockfd, &req);
-    
+void register_storage_server(int sockfd, Request* req) {
     pthread_mutex_lock(&ss_lock);
     
     if (ss_count >= MAX_STORAGE_SERVERS) {
@@ -194,9 +192,9 @@ void register_storage_server(int sockfd) {
     
     StorageServerInfo* ss = &storage_servers[ss_count];
     ss->ss_id = ss_count;
-    ss->nm_port = req.data_len; // Port sent in data_len
-    ss->client_port = req.sentence_index; // Client port in sentence_index
-    strcpy(ss->ip, req.data);
+    ss->nm_port = req->data_len; // Port sent in data_len
+    ss->client_port = req->sentence_index; // Client port in sentence_index
+    strcpy(ss->ip, req->data);
     ss->is_active = 1;
     ss->file_count = 0;
     pthread_mutex_init(&ss->lock, NULL);
@@ -409,6 +407,15 @@ void handle_create_request(int sockfd, Request* req) {
         return;
     }
     
+    // Check if any storage servers are available
+    if (ss_count == 0) {
+        resp.status = ERR_STORAGE_SERVER_DOWN;
+        strcpy(resp.message, "No storage servers available");
+        send_response(sockfd, &resp);
+        pthread_mutex_unlock(&file_lock);
+        return;
+    }
+    
     // Select storage server (round-robin)
     int ss_id = file_count % ss_count;
     
@@ -589,5 +596,39 @@ void handle_access_control(int sockfd, Request* req) {
     
     pthread_mutex_unlock(&file_lock);
     
+    send_response(sockfd, &resp);
+}
+
+// For data operations (READ/WRITE/STREAM/UNDO/EXEC) return the storage server info
+void handle_forward_request(int sockfd, Request* req) {
+    Response resp = {0};
+
+    pthread_mutex_lock(&file_lock);
+
+    int file_idx = find_file(req->filename);
+    if (file_idx == -1) {
+        resp.status = ERR_FILE_NOT_FOUND;
+        strcpy(resp.message, "File not found");
+        send_response(sockfd, &resp);
+        pthread_mutex_unlock(&file_lock);
+        return;
+    }
+
+    int ss_id = files[file_idx].ss_id;
+    if (ss_id < 0 || ss_id >= ss_count) {
+        resp.status = ERR_STORAGE_SERVER_DOWN;
+        strcpy(resp.message, "Storage server unavailable");
+        send_response(sockfd, &resp);
+        pthread_mutex_unlock(&file_lock);
+        return;
+    }
+
+    resp.status = SUCCESS;
+    strcpy(resp.ss_ip, storage_servers[ss_id].ip);
+    resp.ss_port = storage_servers[ss_id].client_port;
+    strcpy(resp.message, "OK");
+
+    pthread_mutex_unlock(&file_lock);
+
     send_response(sockfd, &resp);
 }
